@@ -95,6 +95,11 @@ def new_round_config(path: PathLike, date: str = None):
             # we do it this way to preserve comments
 
             name = remove_block["name"]
+
+            # a block with no 'until' removes the player indefinitely
+            if "until" not in remove_block:
+                continue
+
             if isinstance(remove_block["until"], tomlkit.items.Date):
                 if remove_block["until"] < date:
                     print(f"Adding {name} back into the pool")

@@ -109,6 +109,44 @@ def test_new_round_config_invalid_remove_until_raises_value_error(tmp_path):
     assert "line 8" in message
 
 
+def test_new_round_config_remove_without_until_is_kept(tmp_path):
+    # A [[remove]] block with no 'until' removes the player indefinitely, so it
+    # must be carried over to the new round rather than raising NonExistentKey.
+    (tmp_path / "people.csv").write_text(dedent("""\
+            name,organisation,email,active
+            Alice,Org1,alice@example.com,True
+            Bob,Org2,bob@example.com,True
+            """))
+
+    (tmp_path / "solution_000001.toml").write_text(dedent("""\
+            cost = 0
+            round = 1
+
+            [[pair]]
+            primary = "Alice"
+            secondary = "Bob"
+            """))
+
+    # An expired block (should go) and an indefinite one (should stay).
+    (tmp_path / "round_000001.toml").write_text(dedent("""\
+            number = 1
+            date = 2026-05-01
+
+            [[remove]]
+            name = "Bob"
+            until = 2026-05-02
+
+            [[remove]]
+            name = "Alice"
+            """))
+
+    new_round_config(tmp_path, date="2026-05-08")
+
+    created_config = tomlkit.parse((tmp_path / "round_000002.toml").read_text())
+    assert [r["name"] for r in created_config["remove"]] == ["Alice"]
+    assert "until" not in created_config["remove"][0]
+
+
 def test_remove_block_line_finds_nth_header():
     source = dedent("""\
             number = 1
