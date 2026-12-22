@@ -1,6 +1,6 @@
 [project]
 name = "colette"
-version = "0.3.1"
+version = "0.3.2"
 description = "Manage rounds of coffee roulette"
 authors = [{ name = "David Horsley", email = "david.e.horsley@gmail.com" }]
 requires-python = ">=3.10,<4"

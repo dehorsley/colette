@@ -413,6 +413,24 @@ converts them to `.toml` on the next run. The only requirement is that each
 pairing has a `primary` and a `secondary` name.
 
 
+### Upgrading to v0.3.2
+
+If you send email, or share a working directory with other people, check these
+before your next round:
+
+- `email.ini` is now used whenever it exists. Earlier versions ignored it, so
+  remove any old one you don't want to use.
+- SMTP connections are now encrypted by default. If your server doesn't support
+  encryption, add `ssl = false` to `email.ini`.
+- `templates/` and `email.ini` are now read from the directory given by `--path`,
+  not the one you run the command from. Nothing changes if you don't use `--path`.
+- Mail.app can't send HTML, so Colette now refuses to try. Use a plain-text
+  template, SMTP or Outlook.
+- Everyone sharing a working directory should upgrade together. Earlier versions
+  may not be able to read a `people.csv` saved by this one if it contains accents
+  or other special characters.
+
+
 ### Upgrading from v0.1.x
 
 If you are upgrading from v0.1.x, you will need to change your templates. The
