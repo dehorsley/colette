@@ -4,7 +4,9 @@ import os
 import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from contextlib import closing
 from pathlib import Path
 from textwrap import dedent
@@ -13,7 +15,7 @@ import pytest
 
 from colette.storage import FileStorage
 from colette.web import api
-from colette.web.server import ColetteServer
+from colette.web.server import ColetteServer, serve
 
 
 @pytest.fixture
@@ -967,3 +969,136 @@ def test_template_preview_is_sandboxed():
     result = api.preview_template("", "{{ cycler.__init__.__globals__ }}")
     assert "unsafe" in result["error"]
     assert result["body"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# making changes over HTTP, as the page does
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def call(live_server):
+    def call(method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        headers = {} if body is None else {"Content-Type": "application/json"}
+        req = urllib.request.Request(
+            f"{live_server}/api/{path}", data=data, headers=headers, method=method
+        )
+        try:
+            with closing(urllib.request.urlopen(req)) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with closing(e):
+                return e.code, json.loads(e.read())
+
+    return call
+
+
+@pytest.mark.parametrize("name", ["Eve", "Zoë Smith", "R&D/Ops?", "100%"])
+def test_http_person_lifecycle(call, name):
+    path = "people/" + urllib.parse.quote(name, safe="")
+    assert call("POST", "people", {"name": name, "email": "e@x.com"})[0] == 201
+    assert call("POST", "people", {"name": name})[0] == 409
+
+    status, person = call("PUT", path, {"organisation": "Org9", "active": False})
+    assert (status, person["name"], person["organisation"]) == (200, name, "Org9")
+    assert person["active"] is False
+    assert person["email"] == "e@x.com"
+    assert person in call("GET", "people")[1]
+
+    assert call("DELETE", path) == (200, {"deleted": name})
+    assert person not in call("GET", "people")[1]
+    assert call("DELETE", path)[0] == 404
+
+
+def test_http_import_people(call):
+    status, result = call("POST", "people/import", {"text": "Eve, Org3\nAlice\n"})
+    assert (status, result["added"], result["skipped"]) == (200, 1, 1)
+    assert "Eve" in [p["name"] for p in call("GET", "people")[1]]
+
+
+def test_http_delete_refused_for_someone_with_history(call):
+    status, result = call("DELETE", "people/Alice")
+    assert status == 409
+    assert "inactive" in result["error"]
+    assert "Alice" in [p["name"] for p in call("GET", "people")[1]]
+
+
+def test_http_round_lifecycle(call):
+    status, created = call("POST", "rounds", {"date": "2026-06-01"})
+    assert (status, created["number"]) == (201, 2)
+    assert call("POST", "rounds", {"date": "2026-06-01"})[0] == 409
+
+    # Alice sits out, leaving Bob and Charlie
+    config = {
+        "date": "2026-06-08",
+        "removes": [{"name": "Alice", "until": 3}],
+        "overrides": [{"pair": ["Bob", "Charlie"], "weight": -5}],
+    }
+    status, saved = call("PUT", "rounds/2/config", config)
+    assert status == 200
+    assert saved["date"] == "2026-06-08"
+    assert saved["removes"] == config["removes"]
+    assert saved["overrides"] == config["overrides"]
+
+    status, solution = call("POST", "rounds/solve", {})
+    assert (status, solution["round"]) == (200, 2)
+    (pair,) = solution["pairs"]
+    names = {pair["primary"]["name"], pair["secondary"]["name"]}
+    assert names == {"Bob", "Charlie"}
+
+    status, again = call("POST", "rounds/solve", {"regenerate": True})
+    assert (status, again["round"]) == (200, 2)
+    assert call("GET", "rounds/2")[1]["solution"]["round"] == 2
+    assert [r["number"] for r in call("GET", "rounds")[1]] == [1, 2]
+    assert call("GET", "history")[1]["rounds_count"] == 2
+
+
+def test_http_templates_and_email_preview(call):
+    assert call("GET", "rounds/1/emails")[0] == 400  # no templates yet
+
+    templates = {"subject": "Coffee", "body": "Hi {{ primary.name }} ☕"}
+    assert call("PUT", "templates", templates)[0] == 200
+    saved = call("GET", "templates")[1]
+    assert {k: saved[k] for k in templates} == templates
+
+    status, emails = call("GET", "rounds/1/emails")
+    assert status == 200
+    assert "Hi Alice ☕" in [m["body"] for m in emails["messages"]]
+
+
+@pytest.mark.parametrize(
+    "method, path, body, status",
+    [
+        ("PUT", "rounds/1/config", {"date": "soon"}, 400),
+        ("PUT", "rounds/99/config", {}, 404),
+        ("PUT", "people/Nobody", {}, 404),
+        ("POST", "rounds/solve", {"max_seconds": "ages"}, 400),
+        ("GET", "nothing", None, 404),
+        ("DELETE", "rounds", None, 404),
+    ],
+)
+def test_http_errors(call, method, path, body, status):
+    actual, result = call(method, path, body)
+    assert actual == status
+    assert result["error"]
+
+
+def test_http_invalid_json(live_server):
+    headers = {"Content-Type": "application/json"}
+    assert _status(f"{live_server}/api/people", headers, b"{oops") == 400
+
+
+@pytest.mark.parametrize("open_browser", [True, False])
+def test_serve_until_interrupted(tmp_path, monkeypatch, capsys, open_browser):
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+
+    def interrupted(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ColetteServer, "serve_forever", interrupted)
+    serve(tmp_path, port=0, open_browser=open_browser)
+
+    out = capsys.readouterr().out
+    assert "Shutting down" in out
+    assert len(opened) == open_browser
+    assert all(url in out for url in opened)

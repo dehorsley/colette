@@ -7,7 +7,7 @@ import pytest
 import tomlkit
 
 import colette.email
-from colette.__main__ import _remove_block_line, email, new_round_config
+from colette.__main__ import _remove_block_line, email, main, new_round_config
 
 
 def test_new_round_config_without_previous_remove_block(tmp_path):
@@ -311,3 +311,160 @@ def test_email_refuses_ambiguous_solutions(paired, desktop_clients, copy, messag
     (paired / copy).write_text(solution)
     with pytest.raises(ValueError, match=message):
         email(paired)
+
+
+@pytest.mark.parametrize(
+    "until, returns",
+    [
+        # the next round is number 2, on 2026-05-08
+        ("1", True),
+        ("2", False),  # still listed, but no longer removed from round 2
+        ("3", False),
+        ("2026-05-07", True),
+        ("2026-05-08", False),
+        ("2026-05-09", False),
+    ],
+)
+def test_new_round_config_brings_people_back(tmp_path, capsys, until, returns):
+    (tmp_path / "people.csv").write_text(
+        "name,organisation,email,active\nAlice,Org1,,1\nBob,Org2,,1\nCat,Org3,,1\n"
+    )
+    (tmp_path / "solution_000001.csv").write_text("primary,secondary\nAlice,Bob\n")
+    # surrounded by others, to check that the right block goes
+    (tmp_path / "round_000001.toml").write_text(
+        dedent(f"""\
+            number = 1
+            date = 2026-05-01
+
+            [[remove]]
+            name = "Alice" # indefinitely
+
+            [[remove]]
+            name = "Bob"
+            until = {until}
+
+            [[remove]]
+            name = "Cat"
+            until = 9
+            """)
+    )
+
+    new_round_config(tmp_path, date="2026-05-08")
+
+    source = (tmp_path / "round_000002.toml").read_text()
+    names = [r["name"] for r in tomlkit.parse(source)["remove"]]
+    assert names == (["Alice", "Cat"] if returns else ["Alice", "Bob", "Cat"])
+    assert "# indefinitely" in source
+    assert ("Adding Bob back" in capsys.readouterr().out) is returns
+
+
+def test_new_round_config_brings_several_people_back(tmp_path):
+    (tmp_path / "people.csv").write_text("name,organisation,email,active\n")
+    (tmp_path / "solution_000001.toml").write_text("cost = 0\nround = 1\npair = []\n")
+    (tmp_path / "round_000001.toml").write_text(
+        "number = 1\ndate = 2026-05-01\n"
+        + "".join(
+            f'[[remove]]\nname = "{name}"\nuntil = {until}\n'
+            for name, until in [("A", 1), ("B", 5), ("C", "2026-05-02"), ("D", 1)]
+        )
+    )
+    new_round_config(tmp_path, date="2026-05-08")
+    doc = tomlkit.parse((tmp_path / "round_000002.toml").read_text())
+    assert [r["name"] for r in doc["remove"]] == ["B"]
+
+
+# --------------------------------------------------------------------------- #
+# the command line itself
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def run(monkeypatch):
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["colette", *map(str, args)])
+        main()
+
+    return run
+
+
+def test_cli_new_then_pair(tmp_path, run, capsys):
+    (tmp_path / "people.csv").write_text(
+        "name,organisation,email,active\nAlice,Org1,,1\nBob,Org1,,1\n"
+    )
+    run("--path", tmp_path, "new", "2026-05-08")
+    doc = tomlkit.parse((tmp_path / "round_000001.toml").read_text())
+    assert doc["date"] == datetime.date(2026, 5, 8)
+
+    capsys.readouterr()
+    run("-p", tmp_path, "pair")
+    out = capsys.readouterr().out
+    assert "are in the same organisation" in out
+    assert (tmp_path / "solution_000001.toml").exists()
+    assert (tmp_path / "solution_000001.csv").exists()
+
+
+def test_cli_pair_needs_a_round(tmp_path, run):
+    (tmp_path / "people.csv").write_text("name,organisation,email,active\n")
+    with pytest.raises(FileNotFoundError, match="colette new"):
+        run("--path", tmp_path, "pair")
+
+
+@pytest.mark.parametrize(
+    "args, preview, pairs",
+    [
+        ([], True, [["Alice", "Bob"], ["Cat", "Dan"]]),
+        (["--no-preview"], False, [["Alice", "Bob"], ["Cat", "Dan"]]),
+        (["-p", "--only", "Dan"], False, [["Cat", "Dan"]]),
+        (["--only", "Dan", "--only", "Bob"], True, [["Alice", "Bob"], ["Cat", "Dan"]]),
+        (["--round", "1"], True, [["Alice", "Dan"]]),
+        (["-n", "1", "--no-preview"], False, [["Alice", "Dan"]]),
+    ],
+)
+def test_cli_email(paired, desktop_clients, monkeypatch, run, args, preview, pairs):
+    monkeypatch.setattr(sys, "platform", "win32")
+    with (paired / "people.csv").open("a") as f:
+        f.write("Cat,Org1,cat@example.com,1\nDan,Org2,dan@example.com,1\n")
+    (paired / "solution_000001.csv").write_text("primary,secondary\nAlice,Dan\n")
+    (paired / "round_000002.toml").write_text("number = 2\ndate = 2026-02-01\n")
+    (paired / "solution_000002.csv").write_text(
+        "primary,secondary\nAlice,Bob\nCat,Dan\n"
+    )
+
+    run("--path", paired, "email", *args)
+
+    call = desktop_clients["outlook_windows"].send_email.call_args
+    assert call.kwargs == {"preview": preview}
+    assert [[r.name for r in m.to] for m in call.args[0]] == pairs
+
+
+@pytest.mark.parametrize("command", ["web", "serve"])
+def test_cli_web(tmp_path, run, command):
+    with patch("colette.web.serve") as serve:
+        run(command)
+        assert serve.call_args.kwargs == {
+            "path": ".",
+            "host": "127.0.0.1",
+            "port": 8080,
+            "open_browser": True,
+            "allow_hosts": (),
+        }
+
+        run(
+            *("--path", tmp_path, command, "--host", "0.0.0.0", "--port", "9000"),
+            *("--no-browser", "--allow-host", "a.lan", "--allow-host", "b.lan"),
+        )
+        assert serve.call_args.kwargs == {
+            "path": str(tmp_path),
+            "host": "0.0.0.0",
+            "port": 9000,
+            "open_browser": False,
+            "allow_hosts": ["a.lan", "b.lan"],
+        }
+
+
+def test_cli_version_and_help(run, capsys):
+    run("version")
+    assert capsys.readouterr().out.strip() == colette.__version__
+
+    with pytest.raises(SystemExit) as e:
+        run()
+    assert e.value.code == 1
+    assert "usage: colette" in capsys.readouterr().out
