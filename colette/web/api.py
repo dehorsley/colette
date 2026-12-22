@@ -20,7 +20,7 @@ from pathlib import Path
 
 import tomlkit
 
-from .. import solver
+from .. import files, solver
 from ..__main__ import new_round_config
 from ..email import render_messages, template_environment
 from ..models import Person, RoundConfig, Solution
@@ -137,7 +137,7 @@ def _read_config_doc(store: FileStorage, n: int):
     path = _config_path(store, n)
     if not path.exists():
         raise ApiError(f"No configuration for round {n}", status=404)
-    return tomlkit.parse(path.read_text())
+    return tomlkit.parse(files.read_text(path))
 
 
 def read_round_config(store: FileStorage, n: int) -> dict:
@@ -218,7 +218,7 @@ def write_round_config(store: FileStorage, n: int, cfg: dict) -> dict:
         raise ApiError(f"No configuration for round {n}", status=404)
 
     people = store.load_people()
-    doc = tomlkit.parse(path.read_text())
+    doc = tomlkit.parse(files.read_text(path))
 
     # --- validate everything up front (no writes yet) -------------------- #
     date_item = None
@@ -307,7 +307,7 @@ def write_round_config(store: FileStorage, n: int, cfg: dict) -> dict:
         elif "remove" in doc:
             del doc["remove"]
 
-    path.write_text(tomlkit.dumps(doc))
+    files.write_text(path, tomlkit.dumps(doc))
     return read_round_config(store, n)
 
 
@@ -394,14 +394,14 @@ def _replace_files(contents: dict[Path, str]):
     """
     # follow symlinks, rather than replacing the link itself
     contents = {path.resolve(): text for path, text in contents.items()}
-    new = {path: path.with_name(f".{path.name}.new") for path in contents}
-    old = {path: path.with_name(f".{path.name}.bak") for path in contents}
+    new = {path: path.with_name(f".new-{path.name}") for path in contents}
+    old = {path: path.with_name(f".old-{path.name}") for path in contents}
     swapped = []
     unrestored = set()
     try:
         for path, text in contents.items():
             shutil.copy2(path, old[path])
-            new[path].write_text(text)
+            files.write_text(new[path], text)
             shutil.copymode(path, new[path])
         for path in contents:
             os.replace(new[path], path)
@@ -440,7 +440,7 @@ def _renamed_history(store: FileStorage, old: str, new: str) -> dict[Path, str]:
         if not is_round and not path.name.startswith("solution_"):
             continue
         try:
-            doc = tomlkit.parse(path.read_text())
+            doc = tomlkit.parse(files.read_text(path))
             hit = False
             if is_round:
                 for r in doc.get("remove", []):
@@ -459,7 +459,7 @@ def _renamed_history(store: FileStorage, old: str, new: str) -> dict[Path, str]:
             changed[path] = tomlkit.dumps(doc)
 
     for path in sorted(store.path.glob("solution_*.csv")):
-        rows = list(csv.reader(io.StringIO(path.read_text())))
+        rows = list(csv.reader(io.StringIO(files.read_text(path))))
         if not rows:
             continue
         columns = [i for i, h in enumerate(rows[0]) if h in ("primary", "secondary")]
@@ -531,7 +531,7 @@ def delete_person(store: FileStorage, name: str) -> dict:
     # override): deleting would orphan that reference and break the round.
     for f in sorted(store.path.glob("round_*.toml")):
         try:
-            doc = tomlkit.parse(f.read_text())
+            doc = tomlkit.parse(files.read_text(f))
         except Exception:
             continue
         referenced = {r.get("name") for r in doc.get("remove", [])}
@@ -823,7 +823,7 @@ def _round_dates(store: FileStorage) -> dict[str, str]:
         except (IndexError, ValueError):
             continue
         try:
-            doc = tomlkit.parse(f.read_text())
+            doc = tomlkit.parse(files.read_text(f))
         except Exception:
             continue
         d = doc.get("date")
@@ -840,8 +840,8 @@ def get_templates(store: FileStorage) -> dict:
     subject = templates / "subject.txt"
     body = templates / "body.html"
     return {
-        "subject": subject.read_text() if subject.exists() else "",
-        "body": body.read_text() if body.exists() else "",
+        "subject": files.read_text(subject) if subject.exists() else "",
+        "body": files.read_text(body) if body.exists() else "",
         "has_subject": subject.exists(),
         "has_body": body.exists(),
     }
@@ -902,7 +902,7 @@ def save_templates(store: FileStorage, data: dict) -> dict:
     if not isinstance(subject, str) and not isinstance(body, str):
         raise ApiError("Provide a subject and/or body to save")
     if isinstance(subject, str):
-        (templates / "subject.txt").write_text(subject)
+        files.write_text(templates / "subject.txt", subject)
     if isinstance(body, str):
-        (templates / "body.html").write_text(body)
+        files.write_text(templates / "body.html", body)
     return get_templates(store)

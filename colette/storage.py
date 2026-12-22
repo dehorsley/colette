@@ -6,6 +6,7 @@ from textwrap import dedent
 
 import tomlkit
 
+from . import files
 from .models import Person, RoundConfig, Solution
 
 
@@ -115,7 +116,7 @@ class FileStorage(Storage):
             round = int(csv_file.stem.split("_")[1])
 
             toml_solutions.append(
-                Solution.loads_csv(csv_file.read_text(), people, round)
+                Solution.loads_csv(files.read_text(csv_file), people, round)
             )
         toml_solutions.sort(key=lambda s: s.round)
 
@@ -129,7 +130,7 @@ class FileStorage(Storage):
         """
         seen: dict[int, str] = {}
         for file in sorted(self.path.glob("solution_*.toml")):
-            round = tomlkit.parse(file.read_text())["round"]
+            round = tomlkit.parse(files.read_text(file))["round"]
             suffix = file.stem.split("_", 1)[1]
             if suffix.isdigit() and int(suffix) != round:
                 raise ValueError(
@@ -160,10 +161,7 @@ class FileStorage(Storage):
                 )
             )
 
-        with path.open() as f:
-            people = Person.load(f)
-
-        return people
+        return Person.loads(files.read_text(path))
 
     def num_rounds(self) -> int:
         raise NotImplementedError()

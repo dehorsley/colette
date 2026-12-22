@@ -2,10 +2,13 @@ import re
 import warnings
 from dataclasses import dataclass, field
 from os import PathLike
+from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import BaseLoader, Environment, TemplateNotFound
+from jinja2.loaders import split_template_path
 from jinja2.sandbox import SandboxedEnvironment
 
+from .. import files
 from ..models import RoundConfig, Solution
 
 # Templates may be plain text or HTML. Look for real tags, so that something like
@@ -38,6 +41,19 @@ class Message:
     attachments: list[str] = field(default_factory=list)
 
 
+class TemplateLoader(BaseLoader):
+    """Load templates from a directory, in any encoding Colette can read."""
+
+    def __init__(self, path: PathLike):
+        self.path = Path(path)
+
+    def get_source(self, environment, template):
+        file = self.path.joinpath(*split_template_path(template))
+        if not file.is_file():
+            raise TemplateNotFound(template, f"{template!r} not found in {self.path}")
+        return files.read_text(file), str(file), None
+
+
 class TemplateEnvironment(SandboxedEnvironment):
     """Sandboxed Jinja2 environment used for every email template.
 
@@ -55,7 +71,7 @@ class TemplateEnvironment(SandboxedEnvironment):
 
 def template_environment(path: PathLike | None = None) -> Environment:
     """Environment for rendering email templates, loading them from ``path``."""
-    loader = None if path is None else FileSystemLoader(path)
+    loader = None if path is None else TemplateLoader(path)
     return TemplateEnvironment(loader=loader)
 
 

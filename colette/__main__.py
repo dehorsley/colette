@@ -10,7 +10,7 @@ from textwrap import dedent
 
 import tomlkit
 
-from . import __version__, solver, storage
+from . import __version__, files, solver, storage
 from .email import render_messages, template_environment
 
 _REMOVE_HEADER = re.compile(r"^\s*\[\[\s*remove\s*\]\]")
@@ -39,7 +39,7 @@ def _email_sender(path: Path):
 
         # no interpolation, so that a password may contain "%"
         config = configparser.ConfigParser(interpolation=None)
-        config.read(config_path)
+        config.read_string(files.read_text(config_path), source=str(config_path))
         return SmtpClient(config).send_email
 
     if sys.platform == "darwin":
@@ -115,7 +115,7 @@ def new_round_config(path: PathLike, date: str = None):
     previous_round_config_path = store.path / f"round_{last_round:06d}.toml"
 
     if previous_round_config_path.exists():
-        new_round_config = tomlkit.parse(previous_round_config_path.read_text())
+        new_round_config = tomlkit.parse(files.read_text(previous_round_config_path))
 
         new_round_config["number"] = new_round
         new_round_config["date"] = date
@@ -147,7 +147,7 @@ def new_round_config(path: PathLike, date: str = None):
 
             # error if neither date nor round
             until = remove_block["until"]
-            line = _remove_block_line(previous_round_config_path.read_text(), i)
+            line = _remove_block_line(files.read_text(previous_round_config_path), i)
             location = f"on line {line}" if line is not None else f"at index {i}"
             raise ValueError(
                 f"Invalid 'until' value for remove block {name!r} {location} of "
@@ -166,7 +166,7 @@ def new_round_config(path: PathLike, date: str = None):
     new_round_config_path = store.path / f"round_{new_round:06d}.toml"
     if new_round_config_path.exists():
         raise RuntimeError(f"Round config {new_round_config_path} already exists")
-    new_round_config_path.write_text(tomlkit.dumps(new_round_config))
+    files.write_text(new_round_config_path, tomlkit.dumps(new_round_config))
 
     print(f"Created round config for round {new_round}")
 
@@ -227,6 +227,12 @@ def serve(
 
 
 def main():
+    # Names may contain characters that this terminal, or a file the output is
+    # redirected to, can't represent. Show a "?" rather than failing part way.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(
         "colette",
         description="""\

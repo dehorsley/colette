@@ -76,7 +76,10 @@ You will need a `people.csv` comma separated value file with the following heade
 
     name,organisation,email,active
 
-You can create one with your favourite spreadsheet, or text editor.
+You can create one with your favourite spreadsheet, or text editor. If any names
+have accents or other special characters, save it as UTF-8 (in Excel, choose "CSV
+UTF-8"). Colette always writes its files as UTF-8.
+
 Each participating (or previously participating) player should be listed on an
 individual row with the following comma separated values:
 
