@@ -31,6 +31,8 @@ colette = "colette.__main__:main"
 
 [dependency-groups]
 dev = ["pytest>=7.4.3,<10"]
+# drives a real browser in tests/test_browser.py
+browser = ["playwright>=1.49,<2"]
 
 [tool.uv]
 default-groups = "all"
