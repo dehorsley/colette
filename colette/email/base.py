@@ -1,9 +1,25 @@
+import re
 import warnings
 from dataclasses import dataclass, field
+from os import PathLike
 
 from jinja2 import Environment, FileSystemLoader
+from jinja2.sandbox import SandboxedEnvironment
 
 from ..models import RoundConfig, Solution
+
+# Templates may be plain text or HTML. Look for real tags, so that something like
+# "<someone@example.com>" in a plain-text body isn't mistaken for markup.
+_HTML_TAG = re.compile(
+    r"<!doctype html|</?(html|head|body|p|div|span|br|a|b|i|em|strong|ul|ol|li"
+    r"|table|h[1-6]|img|hr)(\s[^<>]*)?/?>",
+    re.IGNORECASE,
+)
+
+
+def is_html(body: str) -> bool:
+    """Whether a rendered message body is HTML rather than plain text."""
+    return _HTML_TAG.search(body) is not None
 
 
 @dataclass
@@ -22,6 +38,27 @@ class Message:
     attachments: list[str] = field(default_factory=list)
 
 
+class TemplateEnvironment(SandboxedEnvironment):
+    """Sandboxed Jinja2 environment used for every email template.
+
+    Templates only need to format the data they are given. On top of Jinja's own
+    sandbox, this refuses calls to Colette's own methods, some of which read and
+    write files (e.g. ``round_config.dump(path)``).
+    """
+
+    def is_safe_callable(self, obj) -> bool:
+        module = getattr(obj, "__module__", None) or ""
+        if module.split(".")[0] == __name__.split(".")[0]:
+            return False
+        return super().is_safe_callable(obj)
+
+
+def template_environment(path: PathLike | None = None) -> Environment:
+    """Environment for rendering email templates, loading them from ``path``."""
+    loader = None if path is None else FileSystemLoader(path)
+    return TemplateEnvironment(loader=loader)
+
+
 def render_messages(
     solution: Solution,
     round_config: RoundConfig,
@@ -34,13 +71,13 @@ def render_messages(
         solution (Solution): The solution object containing pairs and caviats.
         round_config (RoundConfig): The round configuration object.
         env (Environment, optional): A Jinja2 environment object. Defaults to a
-        new FileSystemLoader environment for the "templates" directory.
+        sandboxed environment loading from the "templates" directory.
 
     Returns:
         list[Message]: A list of Message objects containing the rendered email messages.
     """
     if env is None:
-        env = Environment(loader=FileSystemLoader("templates"))
+        env = template_environment("templates")
     body_template = env.get_template("body.html")
     subject_template = env.get_template("subject.txt")
 
@@ -69,7 +106,8 @@ def render_messages(
         )
 
         msg = Message(
-            subject=subject,
+            # a subject is a single line, however the template is laid out
+            subject=" ".join(subject.split()),
             body=body,
             to=[
                 Recipient(primary.name, primary.email),

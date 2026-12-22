@@ -85,3 +85,18 @@ def test_mail_installed():
         side_effect=ApplicationNotFoundError("Mail"),
     ):
         assert mail_installed() is False
+
+
+@pytestmark
+def test_html_is_never_really_sent():
+    from colette.email.mail_macos import send_email
+
+    msg = Message("Coffee", "Hi<br>there", [Recipient("Alice", "alice@example.com")])
+    with patch("colette.email.mail_macos.app") as app:
+        with pytest.raises(RuntimeError, match="HTML"):
+            send_email([msg], preview=False)
+        app.assert_not_called()
+
+        with pytest.warns(UserWarning, match="HTML"):
+            send_email([msg], preview=True)
+        app.return_value.make.return_value.send.assert_not_called()

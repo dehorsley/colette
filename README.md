@@ -148,8 +148,11 @@ in each round, so that each player has a turn at being the "organiser" and the
 
 ### email.ini
 
-If using SMTP email, you will need to create an `email.ini` file.
-If you want to use Outlook or Mail.app, you remove this file.
+If using SMTP email, you will need to create an `email.ini` file in the working
+directory. When this file exists Colette always sends over SMTP. Remove it to use
+your desktop mail client instead: Outlook on Windows, or on macOS Outlook if it
+is installed and Mail.app otherwise. On Linux only SMTP is supported.
+
 This needs the following format:
 
 ```ini
@@ -161,6 +164,10 @@ ssl = true
 username = email.name@emailprovider.com
 password = thepasswordfortheaccount
 ```
+
+The connection is encrypted unless you set `ssl = false`, which you should only do
+for a server that doesn't support encryption, such as a local relay. Use the port
+your provider gives you: both 587 (STARTTLS) and 465 work.
 
 ### Round configuration files (`round_*.toml`) (generated)
 
@@ -294,10 +301,19 @@ Once you are happy with the pairings, you can send the emails by running:
 
     colette email
 
-By default, this will preview the emails in your default mail client. If you
-want to send the emails, you can add the `--no-preview` flag:
+By default, this will preview the emails in your mail client (or print them, if
+you are using SMTP). If you want to send the emails, you can add the
+`--no-preview` flag:
 
     colette email --no-preview
+
+If some emails can't be sent over SMTP, the rest still are, and Colette lists the
+ones that failed. Retry just those pairs by naming someone in each:
+
+    colette email --no-preview --only "Mary Poppins"
+
+Mail.app can only send plain text, so Colette refuses to send an HTML template
+with it. Use SMTP or Outlook for HTML.
 
 Happy rouletting! Any problems with the program itself, file an issue
 on the [Colette GitHub project](https://github.com/dehorsley/colette/issues).
@@ -322,7 +338,8 @@ people, optionally setting up email templates, and running the first round.
 From the GUI you can:
 
 - **People** — add, edit, activate/deactivate or remove participants, or paste a
-  whole list at once ("Import several at once").
+  whole list at once ("Import several at once"). Renaming someone here also
+  updates their name in your existing round and solution files.
 - **Rounds** — create the next round, set its date, temporarily remove people
   (optionally "until" a round number or date), let someone "sit out" of an
   odd-numbered round, and nudge specific pairs together or apart — then generate
@@ -346,7 +363,10 @@ Useful options:
     colette --path ./my-roulette web
 
 The server binds to `127.0.0.1` (localhost) only and has no authentication, so
-it is intended to be run on your own machine. Like the rest of Colette, it needs
+it is intended to be run on your own machine. It refuses requests made by other
+websites, but anyone who can reach the port can use it, so be careful with
+`--host`. If you do share it, and it refuses the name people reach your computer
+by, add that name with `--allow-host`. Like the rest of Colette, it needs
 only the Python standard library — no extra dependencies required.
 
 

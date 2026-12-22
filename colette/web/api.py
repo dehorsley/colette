@@ -12,13 +12,17 @@ from __future__ import annotations
 import csv
 import dataclasses
 import datetime
+import functools
 import io
+import os
+import shutil
+from pathlib import Path
 
 import tomlkit
 
 from .. import solver
 from ..__main__ import new_round_config
-from ..email import render_messages
+from ..email import render_messages, template_environment
 from ..models import Person, RoundConfig, Solution
 from ..storage import FileStorage
 
@@ -40,6 +44,17 @@ class ApiError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def _locked(func):
+    """Hold the store's lock for the whole of ``func(store, ...)``."""
+
+    @functools.wraps(func)
+    def wrapper(store: FileStorage, *args, **kwargs):
+        with store.lock:
+            return func(store, *args, **kwargs)
+
+    return wrapper
 
 
 # --------------------------------------------------------------------------- #
@@ -186,6 +201,7 @@ def _until_norm(value) -> str:
     return "x:" + str(value)
 
 
+@_locked
 def write_round_config(store: FileStorage, n: int, cfg: dict) -> dict:
     """Write a round's TOML config from a JSON-friendly representation.
 
@@ -316,6 +332,7 @@ def _validate_person_payload(data: dict) -> dict:
     }
 
 
+@_locked
 def add_person(store: FileStorage, data: dict) -> dict:
     fields = _validate_person_payload(data)
     try:
@@ -329,6 +346,7 @@ def add_person(store: FileStorage, data: dict) -> dict:
     return person_dict(people[fields["name"]])
 
 
+@_locked
 def add_people_bulk(store: FileStorage, text: str) -> dict:
     """Append many people pasted as ``name, organisation, email`` lines.
 
@@ -367,6 +385,99 @@ def add_people_bulk(store: FileStorage, text: str) -> dict:
     return {"added": len(added), "skipped": len(skipped), "errors": errors}
 
 
+def _replace_files(contents: dict[Path, str]):
+    """Replace several files, so that either all of them change or none do.
+
+    The new contents and a backup of each file are written alongside first.
+    After that only renames are needed, both to swap the new files in and to put
+    the old ones back, so running out of disk space can't leave a mixture.
+    """
+    # follow symlinks, rather than replacing the link itself
+    contents = {path.resolve(): text for path, text in contents.items()}
+    new = {path: path.with_name(f".{path.name}.new") for path in contents}
+    old = {path: path.with_name(f".{path.name}.bak") for path in contents}
+    swapped = []
+    unrestored = set()
+    try:
+        for path, text in contents.items():
+            shutil.copy2(path, old[path])
+            new[path].write_text(text)
+            shutil.copymode(path, new[path])
+        for path in contents:
+            os.replace(new[path], path)
+            swapped.append(path)
+    except BaseException:
+        for path in swapped:
+            try:
+                os.replace(old[path], path)
+            except OSError:
+                unrestored.add(path)  # keep going, and keep its backup
+        raise
+    finally:
+        for path in contents:
+            new[path].unlink(missing_ok=True)
+            if path not in unrestored:
+                old[path].unlink(missing_ok=True)
+
+
+def _renamed_history(store: FileStorage, old: str, new: str) -> dict[Path, str]:
+    """New contents for every round and solution file that mentions ``old``.
+
+    People are identified by name in those files, so a rename has to be carried
+    through to them. Nothing is written here: a file that can't be read rejects
+    the rename before anything has changed.
+    """
+    changed: dict[Path, str] = {}
+
+    def rename_keys(table, keys) -> bool:
+        hits = [k for k in keys if table.get(k) == old]
+        for k in hits:
+            table[k] = new
+        return bool(hits)
+
+    for path in sorted(store.path.glob("*.toml")):
+        is_round = path.name.startswith("round_")
+        if not is_round and not path.name.startswith("solution_"):
+            continue
+        try:
+            doc = tomlkit.parse(path.read_text())
+            hit = False
+            if is_round:
+                for r in doc.get("remove", []):
+                    hit |= rename_keys(r, ["name"])
+                for o in doc.get("override", []):
+                    for i, name in enumerate(o.get("pair", [])):
+                        if name == old:
+                            o["pair"][i] = new
+                            hit = True
+            else:
+                for p in doc.get("pair", []):
+                    hit |= rename_keys(p, ["primary", "secondary"])
+        except Exception as e:
+            raise ApiError(f"Can't rename {old}: {path.name} is invalid ({e})") from e
+        if hit:
+            changed[path] = tomlkit.dumps(doc)
+
+    for path in sorted(store.path.glob("solution_*.csv")):
+        rows = list(csv.reader(io.StringIO(path.read_text())))
+        if not rows:
+            continue
+        columns = [i for i, h in enumerate(rows[0]) if h in ("primary", "secondary")]
+        hit = False
+        for row in rows[1:]:
+            for i in columns:
+                if i < len(row) and row[i] == old:
+                    row[i] = new
+                    hit = True
+        if hit:
+            buf = io.StringIO()
+            csv.writer(buf, lineterminator="\n").writerows(rows)
+            changed[path] = buf.getvalue()
+
+    return changed
+
+
+@_locked
 def update_person(store: FileStorage, name: str, data: dict) -> dict:
     people = store.load_people()
     if name not in people:
@@ -393,10 +504,15 @@ def update_person(store: FileStorage, name: str, data: dict) -> dict:
         (updated.name if k == name else k): (updated if k == name else v)
         for k, v in people.items()
     }
-    store.store_people(people)
+
+    history = _renamed_history(store, name, new_name) if new_name != name else {}
+    _replace_files(
+        {store.path / "people.csv": Person.dumps_csv(people.values()), **history}
+    )
     return person_dict(updated)
 
 
+@_locked
 def delete_person(store: FileStorage, name: str) -> dict:
     people = store.load_people()
     if name not in people:
@@ -526,6 +642,7 @@ def get_round(store: FileStorage, n: int) -> dict:
     return result
 
 
+@_locked
 def create_round(store: FileStorage, date: str | None = None) -> dict:
     """Create the next round's config (mirrors ``colette new``)."""
     try:
@@ -581,8 +698,22 @@ def solve(
         ) from e
 
     solution = solver.solve_round(config, previous_rounds=previous, **kwargs)
-    store.store_solution(solution)
-    store.store_solution(solution, type="csv")
+
+    # Solving can take minutes, so it doesn't hold the lock. Someone may have been
+    # renamed or deleted meanwhile, and a solution naming them couldn't be loaded.
+    with store.lock:
+        current = store.load_people()
+        names = {
+            p.name for pair in solution.pairs for p in (pair.primary, pair.secondary)
+        }
+        if gone := sorted(names - current.keys()):
+            raise ApiError(
+                f"{', '.join(gone)} was renamed or deleted while the pairings were "
+                "being generated. Nothing was saved; generate them again.",
+                status=409,
+            )
+        store.store_solution(solution)
+        store.store_solution(solution, type="csv")
     return _solution_dict(solution, people)
 
 
@@ -620,9 +751,7 @@ def preview_emails(store: FileStorage, n: int) -> dict:
         )
     config = store.load_round_config(n, people)
 
-    from jinja2 import Environment, FileSystemLoader
-
-    env = Environment(loader=FileSystemLoader(str(templates)))
+    env = template_environment(templates)
     messages = render_messages(solution, config, env=env)
     return {
         "round": n,
@@ -740,9 +869,7 @@ def preview_template(subject: str, body: str) -> dict:
     Never raises on bad template syntax — returns the error in the payload so
     the editor can show it inline while you type.
     """
-    from jinja2 import Environment
-
-    env = Environment()  # autoescape off, matching the email renderer
+    env = template_environment()  # the same environment real emails use
     ctx = {
         "primary": _PREVIEW_PRIMARY,
         "secondary": _PREVIEW_SECONDARY,
@@ -766,6 +893,7 @@ def preview_template(subject: str, body: str) -> dict:
     return result
 
 
+@_locked
 def save_templates(store: FileStorage, data: dict) -> dict:
     templates = store.path / "templates"
     templates.mkdir(parents=True, exist_ok=True)

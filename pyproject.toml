@@ -19,7 +19,7 @@ dependencies = [
     "Jinja2>=3.1,<4",
     "tomlkit>=0.12.1,<0.13",
     "appscript>=1.2.2,<2 ; sys_platform == 'darwin'",
-    "pywin32>=306,<307 ; sys_platform == 'win32'",
+    "pywin32>=306 ; sys_platform == 'win32'",
 ]
 
 [project.urls]

@@ -1,10 +1,13 @@
 import datetime
+import sys
 from textwrap import dedent
+from unittest.mock import MagicMock, patch
 
 import pytest
 import tomlkit
 
-from colette.__main__ import _remove_block_line, new_round_config
+import colette.email
+from colette.__main__ import _remove_block_line, email, new_round_config
 
 
 def test_new_round_config_without_previous_remove_block(tmp_path):
@@ -191,3 +194,120 @@ def test_remove_block_line_returns_none_when_not_found():
             """)
     assert _remove_block_line(source, 1) is None
     assert _remove_block_line("", 0) is None
+
+
+@pytest.fixture
+def paired(tmp_path, monkeypatch):
+    """A working directory with one solved round, which isn't the cwd."""
+    path = tmp_path / "roulette"
+    (path / "templates").mkdir(parents=True)
+    (path / "templates" / "subject.txt").write_text("Coffee")
+    (path / "templates" / "body.html").write_text("Hi {{ primary.name }}")
+    (path / "people.csv").write_text(
+        "name,organisation,email,active\n"
+        "Alice,Org1,alice@example.com,1\n"
+        "Bob,Org2,bob@example.com,1\n"
+    )
+    (path / "round_000001.toml").write_text("number = 1\ndate = 2026-01-01\n")
+    (path / "solution_000001.csv").write_text("primary,secondary\nAlice,Bob\n")
+    monkeypatch.chdir(tmp_path)
+    return path
+
+
+@pytest.fixture
+def desktop_clients(monkeypatch):
+    """Stand-ins for the desktop mail clients, so that no real one is used."""
+    clients = {}
+    for name in ("outlook_macos", "mail_macos", "outlook_windows"):
+        clients[name] = MagicMock()
+        monkeypatch.setitem(sys.modules, f"colette.email.{name}", clients[name])
+        monkeypatch.setattr(colette.email, name, clients[name], raising=False)
+    return clients
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32", "linux"])
+def test_email_ini_selects_smtp(paired, desktop_clients, monkeypatch, platform):
+    monkeypatch.setattr(sys, "platform", platform)
+    (paired / "email.ini").write_text(
+        "[email]\nfrom = robot@example.com\nserver = smtp.test\n"
+        "username = robot\npassword = 100%secret\n"
+    )
+    with patch("smtplib.SMTP") as smtp, patch("ssl.create_default_context"):
+        smtp.return_value.send_message.return_value = {}
+        email(paired, preview=False)
+
+    smtp.return_value.login.assert_called_once_with("robot", "100%secret")
+    smtp.return_value.send_message.assert_called_once()
+    for client in desktop_clients.values():
+        client.send_email.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "platform, outlook_installed, expected",
+    [
+        ("darwin", True, "outlook_macos"),
+        ("darwin", False, "mail_macos"),
+        ("win32", True, "outlook_windows"),
+    ],
+)
+def test_email_uses_desktop_client_without_email_ini(
+    paired, desktop_clients, monkeypatch, platform, outlook_installed, expected
+):
+    monkeypatch.setattr(sys, "platform", platform)
+    desktop_clients["outlook_macos"].outlook_installed.return_value = outlook_installed
+    email(paired)
+
+    used = [n for n, c in desktop_clients.items() if c.send_email.called]
+    assert used == [expected]
+
+
+def test_email_without_any_client_explains_smtp(paired, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(RuntimeError, match="email.ini"):
+        email(paired)
+
+
+def test_email_refuses_to_send_with_missing_address(paired, desktop_clients):
+    people = paired / "people.csv"
+    people.write_text(people.read_text().replace("bob@example.com", ""))
+    with pytest.raises(RuntimeError, match="Bob"):
+        email(paired, preview=False)
+    for client in desktop_clients.values():
+        client.send_email.assert_not_called()
+
+
+def test_email_unknown_round(paired):
+    with pytest.raises(RuntimeError, match="round 7"):
+        email(paired, round=7)
+
+
+def test_email_only_named_pairs(paired, desktop_clients, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    with (paired / "people.csv").open("a") as f:
+        f.write("Cat,Org1,cat@example.com,1\nDan,Org2,,1\n")
+    (paired / "solution_000001.csv").write_text(
+        "primary,secondary\nAlice,Bob\nCat,Dan\n"
+    )
+    # Dan has no address, but isn't being emailed
+    email(paired, preview=False, only=["Bob"])
+
+    (msgs,) = desktop_clients["outlook_windows"].send_email.call_args.args
+    assert [[r.name for r in m.to] for m in msgs] == [["Alice", "Bob"]]
+
+    with pytest.raises(RuntimeError, match="Zed"):
+        email(paired, only=["Zed"])
+
+
+@pytest.mark.parametrize(
+    "copy, message",
+    [
+        ("solution_000002.toml", "solution_000002.toml says it is for round 1"),
+        ("solution_backup.toml", "are both for round 1"),
+    ],
+)
+def test_email_refuses_ambiguous_solutions(paired, desktop_clients, copy, message):
+    solution = 'cost = 0\nround = 1\n[[pair]]\nprimary = "Alice"\nsecondary = "Bob"\n'
+    (paired / "solution_000001.toml").write_text(solution)
+    (paired / copy).write_text(solution)
+    with pytest.raises(ValueError, match=message):
+        email(paired)

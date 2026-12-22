@@ -4,12 +4,19 @@ Uses only the standard library: a :class:`http.server.ThreadingHTTPServer`
 serves a single-page app (static files under ``static/``) and a JSON API backed
 by :mod:`colette.web.api`. It is intended to be run locally by a single user, so
 it binds to localhost and has no authentication.
+
+Other websites open in the same browser can still send requests to a local
+server, so requests are only accepted when they are addressed to this server by
+a name it knows (which defeats DNS rebinding) and, if they come from a web page,
+when that page was served from here.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+import socket
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -78,6 +85,50 @@ class Handler(BaseHTTPRequestHandler):
     def _send_error_json(self, message, status):
         self._send_json({"error": message}, status=status)
 
+    def _host_allowed(self) -> bool:
+        """Whether the Host header is a name this server should answer to.
+
+        IP addresses are always fine: DNS rebinding needs a domain name.
+        """
+        try:
+            host = urlparse(f"//{self.headers.get('Host', '')}").hostname
+            host = (host or "").rstrip(".")
+        except ValueError:
+            return False
+        if not host:
+            return False
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return host in self.server.allowed_hosts  # type: ignore[attr-defined]
+
+    def _rejection(self, method) -> tuple[str, HTTPStatus] | None:
+        """Why this request must be refused, or None if it is acceptable."""
+        if not self._host_allowed():
+            host = self.headers.get("Host", "")
+            return (
+                f"Unrecognised host name {host!r}. If this is a name for the "
+                "computer running Colette, restart it with --allow-host NAME.",
+                HTTPStatus.FORBIDDEN,
+            )
+
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            host = self.headers.get("Host", "")
+            if urlparse(origin).netloc.lower() != host.lower():
+                return "Cross-origin requests are not allowed", HTTPStatus.FORBIDDEN
+
+        # Browsers send "simple" content types cross-origin without asking first.
+        has_body = self.headers.get("Content-Length", "0") != "0"
+        if method in ("POST", "PUT") and has_body:
+            if self.headers.get_content_type() != "application/json":
+                return (
+                    "Content-Type must be application/json",
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+        return None
+
     def _read_body(self) -> dict:
         length = int(self.headers.get("Content-Length", 0) or 0)
         if length == 0:
@@ -99,6 +150,10 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method):
         parsed = urlparse(self.path)
         path = parsed.path
+
+        rejection = self._rejection(method)
+        if rejection is not None:
+            return self._send_error_json(*rejection)
 
         if not path.startswith("/api/"):
             if method == "GET":
@@ -243,14 +298,24 @@ class Handler(BaseHTTPRequestHandler):
 class ColetteServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, server_address, path):
+    def __init__(self, server_address, path, allow_hosts=()):
         super().__init__(server_address, Handler)
         self.store = FileStorage(path)
+        hostname = socket.gethostname().lower()
+        self.allowed_hosts = {
+            "localhost",
+            str(server_address[0]).lower(),
+            hostname,
+            # the same computer by its short name, and as advertised on a LAN
+            hostname.split(".")[0],
+            hostname.split(".")[0] + ".local",
+            *(name.lower().rstrip(".") for name in allow_hosts),
+        }
 
 
-def serve(path=".", host="127.0.0.1", port=8080, open_browser=True):
+def serve(path=".", host="127.0.0.1", port=8080, open_browser=True, allow_hosts=()):
     """Start the Colette web GUI server (blocking)."""
-    server = ColetteServer((host, port), path)
+    server = ColetteServer((host, port), path, allow_hosts)
     actual_port = server.server_address[1]
     url = f"http://{host}:{actual_port}/"
     print(f"Colette web GUI serving {Path(path).resolve()}")

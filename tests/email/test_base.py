@@ -4,8 +4,9 @@ from unittest.mock import patch
 
 import pytest
 from jinja2 import DictLoader, Environment, TemplateNotFound
+from jinja2.exceptions import SecurityError
 
-from colette.email import Recipient, render_messages
+from colette.email import Recipient, render_messages, template_environment
 from colette.solver import Pair, Person, RoundConfig, Solution
 
 
@@ -101,3 +102,28 @@ def test_render_messages_template_not_found(round_config, solution):
         mock_get_template.side_effect = TemplateNotFound("foo")
         with pytest.raises(TemplateNotFound):
             render_messages(solution, round_config)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{ cycler.__init__.__globals__ }}",
+        "{{ round_config.dump(target) }}",
+    ],
+)
+def test_templates_are_sandboxed(tmp_path, round_config, template):
+    target = tmp_path / "written"
+    env = template_environment()
+    with pytest.raises(SecurityError):
+        env.from_string(template).render(round_config=round_config, target=target)
+    assert not target.exists()
+
+
+def test_subject_is_always_one_line(solution, round_config):
+    env = template_environment()
+    env.loader = DictLoader(
+        {"body.html": "Hi", "subject.txt": "{% if primary %}\nCoffee\n{% endif %}\n\n"}
+    )
+    assert {m.subject for m in render_messages(solution, round_config, env)} == {
+        "Coffee"
+    }
