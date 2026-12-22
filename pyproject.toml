@@ -6,6 +6,7 @@ authors = [{ name = "David Horsley", email = "david.e.horsley@gmail.com" }]
 requires-python = ">=3.10,<4"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
