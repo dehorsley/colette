@@ -1,17 +1,17 @@
 import argparse
 import configparser
 import datetime
-import os
 import re
 import sys
 from inspect import signature
 from os import PathLike
+from pathlib import Path
 from textwrap import dedent
 
 import tomlkit
 
-from . import __version__, solver, storage
-from .email import render_messages
+from . import __version__, files, solver, storage
+from .email import render_messages, template_environment
 
 _REMOVE_HEADER = re.compile(r"^\s*\[\[\s*remove\s*\]\]")
 
@@ -31,41 +31,72 @@ def _remove_block_line(source: str, index: int) -> int | None:
     return None
 
 
-def email(path: PathLike, round: int = None, preview=True):
+def _email_sender(path: Path):
+    """Pick how to send email: SMTP if configured, else a desktop mail client."""
+    config_path = path / "email.ini"
+    if config_path.exists():
+        from .email.smtp import SmtpClient
+
+        # no interpolation, so that a password may contain "%"
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string(files.read_text(config_path), source=str(config_path))
+        return SmtpClient(config).send_email
+
+    if sys.platform == "darwin":
+        from .email import mail_macos, outlook_macos
+
+        if outlook_macos.outlook_installed():
+            return outlook_macos.send_email
+        return mail_macos.send_email
+
+    if sys.platform == "win32":
+        from .email import outlook_windows
+
+        return outlook_windows.send_email
+
+    raise RuntimeError(
+        f"No mail client is supported on {sys.platform}. "
+        f"Create {config_path} to send email over SMTP."
+    )
+
+
+def email(
+    path: PathLike,
+    round: int = None,
+    preview=True,
+    only: list[str] | None = None,
+):
     stor = storage.FileStorage(path)
     people = stor.load_people()
-    previous_solutions = stor.load_solutions(people)
+    solutions = {s.round: s for s in stor.load_solutions(people)}
+    if not solutions:
+        raise RuntimeError("No pairings to email. Create some with `colette pair`")
+    stor.check_solution_rounds()
 
     if round is None:
         # infer round from existing solution files
-        round = len(previous_solutions)
+        round = max(solutions)
         print(f"Sending emails for {round=}...")
+    elif round not in solutions:
+        raise RuntimeError(f"No solution found for round {round}")
 
-    # check for email.ini and parse it
-    if os.path.exists("email.ini"):
-        from .email.smtp import SmtpClient
-
-        config = configparser.ConfigParser()
-        config.read("email.ini")
-        send_email = SmtpClient(config).send_email
-
-    # TODO detect email client
-
-    # if email.ini exists, use that
-    # if not, try to detect email client
-    # if not, ask user to select email client
-
-    if sys.platform == "darwin":
-        from colette.email.outlook_macos import send_email
-    elif sys.platform == "win32":
-        from colette.email.outlook_windows import send_email
-    else:
-        raise RuntimeError(f"Unsupported platform {sys.platform}")
-
-    solution = previous_solutions[round - 1]
     round_config = stor.load_round_config(round, people)
-    msgs = render_messages(solution, round_config)
-    send_email(msgs, preview=preview)
+    env = template_environment(stor.path / "templates")
+    msgs = render_messages(solutions[round], round_config, env=env)
+
+    if only:
+        emailed = {r.name for m in msgs for r in m.to}
+        unknown = [name for name in only if name not in emailed]
+        if unknown:
+            raise RuntimeError(f"Not paired in round {round}: {', '.join(unknown)}")
+        msgs = [m for m in msgs if any(r.name in only for r in m.to)]
+
+    # check before sending anything, rather than failing part way through
+    missing = sorted({r.name for m in msgs for r in m.to if not r.email.strip()})
+    if missing and not preview:
+        raise RuntimeError(f"No email address for: {', '.join(missing)}")
+
+    _email_sender(stor.path)(msgs, preview=preview)
 
 
 def new_round_config(path: PathLike, date: str = None):
@@ -84,7 +115,7 @@ def new_round_config(path: PathLike, date: str = None):
     previous_round_config_path = store.path / f"round_{last_round:06d}.toml"
 
     if previous_round_config_path.exists():
-        new_round_config = tomlkit.parse(previous_round_config_path.read_text())
+        new_round_config = tomlkit.parse(files.read_text(previous_round_config_path))
 
         new_round_config["number"] = new_round
         new_round_config["date"] = date
@@ -116,7 +147,7 @@ def new_round_config(path: PathLike, date: str = None):
 
             # error if neither date nor round
             until = remove_block["until"]
-            line = _remove_block_line(previous_round_config_path.read_text(), i)
+            line = _remove_block_line(files.read_text(previous_round_config_path), i)
             location = f"on line {line}" if line is not None else f"at index {i}"
             raise ValueError(
                 f"Invalid 'until' value for remove block {name!r} {location} of "
@@ -135,7 +166,7 @@ def new_round_config(path: PathLike, date: str = None):
     new_round_config_path = store.path / f"round_{new_round:06d}.toml"
     if new_round_config_path.exists():
         raise RuntimeError(f"Round config {new_round_config_path} already exists")
-    new_round_config_path.write_text(tomlkit.dumps(new_round_config))
+    files.write_text(new_round_config_path, tomlkit.dumps(new_round_config))
 
     print(f"Created round config for round {new_round}")
 
@@ -177,13 +208,31 @@ def pair_from_path(path: PathLike):
     store.store_solution(solution, type="csv")
 
 
-def serve(path: PathLike, host: str = "127.0.0.1", port: int = 8080, open_browser=True):
+def serve(
+    path: PathLike,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    open_browser=True,
+    allow_hosts: list[str] | None = None,
+):
     from .web import serve as serve_web
 
-    serve_web(path=path, host=host, port=port, open_browser=open_browser)
+    serve_web(
+        path=path,
+        host=host,
+        port=port,
+        open_browser=open_browser,
+        allow_hosts=allow_hosts or (),
+    )
 
 
 def main():
+    # Names may contain characters that this terminal, or a file the output is
+    # redirected to, can't represent. Show a "?" rather than failing part way.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(
         "colette",
         description="""\
@@ -258,6 +307,14 @@ def main():
         help="don't preview the email before sending",
     )
 
+    email_parser.add_argument(
+        "--only",
+        action="append",
+        metavar="NAME",
+        help="only email the pair this person is in, e.g. to retry one that "
+        "failed; can be repeated",
+    )
+
     email_parser.set_defaults(func=email)
 
     def add_web_args(p):
@@ -271,6 +328,14 @@ def main():
             type=int,
             default=8080,
             help="port to listen on (default 8080)",
+        )
+        p.add_argument(
+            "--allow-host",
+            dest="allow_hosts",
+            action="append",
+            metavar="NAME",
+            help="another host name people use to reach this server, when "
+            "sharing it with --host; can be repeated",
         )
         p.add_argument(
             "--no-browser",

@@ -3,7 +3,7 @@ from warnings import warn
 
 from appscript import ApplicationNotFoundError, app, k
 
-from .base import Message
+from .base import Message, is_html
 
 
 def mail_installed() -> bool:
@@ -19,14 +19,19 @@ def send_email(msgs: list[Message], preview=False):
     """\
     Sends an email using Mail.app on macOS.
     """
+    if any(is_html(msg.body) for msg in msgs):
+        problem = "Mail.app can't send HTML: recipients would see the tags."
+        if not preview:
+            raise RuntimeError(
+                f"{problem} Nothing was sent. Use a plain-text templates/body.html, "
+                "or create email.ini to send over SMTP."
+            )
+        warn(problem)
+
     mail = app("Mail")
 
     for msg in msgs:
         body = msg.body
-        # if body looks like html: warn our Mail.app implementation doesn't support html
-        if body.strip().startswith("<html>"):
-            warn("Mail.app messaging doesn't support html")
-
         subject = msg.subject
 
         mail_msg = mail.make(

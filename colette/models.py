@@ -8,6 +8,8 @@ from typing import TextIO
 
 import tomlkit
 
+from . import files
+
 
 @dataclass(frozen=True, order=True)
 class Person:
@@ -103,8 +105,7 @@ class Person:
 
     @staticmethod
     def dump_csv(path: PathLike, people):
-        with open(path, "w", newline="") as f:
-            f.write(Person.dumps_csv(people))
+        files.write_text(path, Person.dumps_csv(people), newline="")
 
 
 @dataclass(frozen=True, order=True)
@@ -189,8 +190,7 @@ class RoundConfig:
 
     @staticmethod
     def load(path: PathLike, people: dict[str, Person]) -> "RoundConfig":
-        with open(path) as f:
-            return RoundConfig.loads(f.read(), people=people)
+        return RoundConfig.loads(files.read_text(path), people=people)
 
     @staticmethod
     def loads(s: str, people: dict[str, Person]) -> "RoundConfig":
@@ -291,8 +291,7 @@ class RoundConfig:
         return tomlkit.dumps(doc)
 
     def dump(self, path: PathLike):
-        with open(path, "w") as f:
-            f.write(self.dumps())
+        files.write_text(path, self.dumps())
 
 
 @dataclass
@@ -357,16 +356,14 @@ class Solution:
         return tomlkit.dumps(doc)
 
     def dump(self, path: PathLike):
-        with open(path, "w") as f:
-            f.write(self.dumps())
+        files.write_text(path, self.dumps())
 
     @staticmethod
     def load(
         path: PathLike,
         people: dict[str, Person],
     ) -> "Solution":
-        with open(path) as f:
-            return Solution.loads(f.read(), people=people)
+        return Solution.loads(files.read_text(path), people=people)
 
     @staticmethod
     def loads(
@@ -487,5 +484,4 @@ class Solution:
         return s
 
     def dump_csv(self, path: PathLike):
-        with open(path, "w") as f:
-            f.write(self.dumps_csv())
+        files.write_text(path, self.dumps_csv())

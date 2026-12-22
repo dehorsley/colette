@@ -1,11 +1,12 @@
 [project]
 name = "colette"
-version = "0.3.1"
+version = "0.3.2"
 description = "Manage rounds of coffee roulette"
 authors = [{ name = "David Horsley", email = "david.e.horsley@gmail.com" }]
 requires-python = ">=3.10,<4"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -19,7 +20,7 @@ dependencies = [
     "Jinja2>=3.1,<4",
     "tomlkit>=0.12.1,<0.13",
     "appscript>=1.2.2,<2 ; sys_platform == 'darwin'",
-    "pywin32>=306,<307 ; sys_platform == 'win32'",
+    "pywin32>=306 ; sys_platform == 'win32'",
 ]
 
 [project.urls]
@@ -31,6 +32,8 @@ colette = "colette.__main__:main"
 
 [dependency-groups]
 dev = ["pytest>=7.4.3,<10"]
+# drives a real browser in tests/test_browser.py
+browser = ["playwright>=1.49,<2"]
 
 [tool.uv]
 default-groups = "all"

@@ -1,16 +1,21 @@
 import datetime
 import json
+import os
+import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from contextlib import closing
+from pathlib import Path
 from textwrap import dedent
 
 import pytest
 
 from colette.storage import FileStorage
 from colette.web import api
-from colette.web.server import ColetteServer
+from colette.web.server import ColetteServer, serve
 
 
 @pytest.fixture
@@ -774,3 +779,326 @@ def test_templates_survive_special_characters(store):
     again = api.get_templates(store)
     assert again["subject"] == "Røund {{ n }}"
     assert again["body"] == body
+
+
+# --------------------------------------------------------------------------- #
+# renaming someone with history
+# --------------------------------------------------------------------------- #
+def test_rename_updates_rounds_and_solutions(store_with_round):
+    store = store_with_round
+    config = store.path / "round_000002.toml"
+    config.write_text(
+        dedent("""\
+        number = 2
+        date = 2026-06-01
+
+        [[remove]]
+        name = "Alice" # on leave
+        until = 3
+
+        [[override]]
+        pair = ["Bob", "Alice"]
+        weight = 10
+        """)
+    )
+    csv_copy = store.path / "solution_000001.csv"
+    csv_copy.write_text("primary,secondary,caviets\nAlice,Bob,\nCharlie,Dave,\n")
+
+    api.update_person(store, "Alice", {"name": "Lee, Alicia"})
+
+    pairs = api.get_round(store, 1)["solution"]["pairs"]
+    assert pairs[1]["primary"]["name"] == "Lee, Alicia"
+    assert csv_copy.read_text() == (
+        'primary,secondary,caviets\n"Lee, Alicia",Bob,\nCharlie,Dave,\n'
+    )
+    assert "# on leave" in config.read_text()
+    cfg = api.read_round_config(store, 2)
+    assert cfg["removes"][0]["name"] == "Lee, Alicia"
+    assert cfg["overrides"][0]["pair"] == ["Bob", "Lee, Alicia"]
+    # and the round still loads and solves with the new name
+    assert api.solve(store)["round"] == 2
+
+
+def test_edit_without_rename_leaves_history_alone(store_with_round):
+    solution = store_with_round.path / "solution_000001.toml"
+    before = solution.read_text()
+    api.update_person(store_with_round, "Alice", {"organisation": "Org9"})
+    assert solution.read_text() == before
+
+
+def test_rename_rejected_if_a_file_is_invalid(store_with_round):
+    path = store_with_round.path
+    (path / "round_000002.toml").write_text("not toml [")
+    before = {f: f.read_bytes() for f in path.iterdir()}
+    with pytest.raises(api.ApiError, match="round_000002.toml"):
+        api.update_person(store_with_round, "Alice", {"name": "Alicia"})
+    assert {f: f.read_bytes() for f in path.iterdir()} == before
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_failed_rename_is_rolled_back(store_with_round, monkeypatch, fail_at):
+    path = store_with_round.path
+    before = {f: f.read_bytes() for f in path.iterdir()}
+    replace = os.replace
+    calls = []
+
+    def fail_once(src, dst):
+        calls.append(dst)
+        if len(calls) == fail_at:
+            raise OSError("no")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_once)
+    with pytest.raises(OSError):
+        api.update_person(store_with_round, "Alice", {"name": "Alicia"})
+    assert {f: f.read_bytes() for f in path.iterdir()} == before
+
+
+def test_disk_full_during_rename_changes_nothing(store_with_round, monkeypatch):
+    path = store_with_round.path
+    before = {f: f.read_bytes() for f in path.iterdir()}
+    write_text = Path.write_text
+    written = []
+
+    def full(self, data, *args, **kwargs):
+        if written:
+            write_text(self, "")  # truncated, then no space
+            raise OSError("disk full")
+        written.append(self)
+        return write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full)
+    with pytest.raises(OSError):
+        api.update_person(store_with_round, "Alice", {"name": "Alicia"})
+    assert {f: f.read_bytes() for f in path.iterdir()} == before
+
+
+def test_rename_leaves_no_working_files(store_with_round):
+    path = store_with_round.path
+    before = {f.name for f in path.iterdir()}
+    api.update_person(store_with_round, "Alice", {"name": "Alicia"})
+    assert {f.name for f in path.iterdir()} == before
+
+
+@pytest.mark.parametrize("change", ["rename", "delete"])
+def test_person_changed_while_solving(store, monkeypatch, change):
+    (store.path / "round_000001.toml").write_text("number = 1\ndate = 2026-05-01\n")
+    solve_round = api.solver.solve_round
+
+    def slow_solve(*args, **kwargs):
+        solution = solve_round(*args, **kwargs)
+        # from another thread, as in the server: solving mustn't hold the lock
+        if change == "rename":
+            target, args = api.update_person, (store, "Alice", {"name": "Alicia"})
+        else:
+            target, args = api.delete_person, (store, "Alice")
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        return solution
+
+    monkeypatch.setattr(api.solver, "solve_round", slow_solve)
+    with pytest.raises(api.ApiError, match="Alice was renamed or deleted") as e:
+        api.solve(store)
+    assert e.value.status == 409
+    assert not list(store.path.glob("solution_*"))
+    monkeypatch.undo()
+    assert api.solve(store)["round"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# requests from elsewhere
+# --------------------------------------------------------------------------- #
+def _status(url, headers, data=None):
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with closing(urllib.request.urlopen(req)) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        with closing(e):
+            return e.code
+
+
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        ({}, 200),
+        ({"Host": "localhost:8080"}, 200),
+        ({"Host": "192.168.1.5:8080"}, 200),
+        ({"Host": "localhost:8080", "Origin": "http://localhost:8080"}, 200),
+        ({"Host": "other.example"}, 403),
+        ({"Host": "other.example", "Origin": "http://other.example"}, 403),
+        ({"Origin": "http://other.example"}, 403),
+        ({"Origin": "null"}, 403),
+        ({"Host": "localhost:8080", "Origin": "http://localhost:3000"}, 403),
+    ],
+)
+def test_requests_from_other_sites_are_refused(live_server, headers, expected):
+    json_type = {"Content-Type": "application/json"}
+    preview = f"{live_server}/api/templates/preview"
+    assert _status(f"{live_server}/api/people", headers) == expected
+    assert _status(preview, headers | json_type, b"{}") == expected
+
+
+def test_names_for_this_computer_are_allowed(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, "gethostname", lambda: "Box.example.org")
+    with closing(socket.socket()) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = ColetteServer(("127.0.0.1", port), tmp_path, ["Coffee.lan"])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}/api/people"
+    try:
+        for host in ("box", "box.local", "BOX.example.org", "coffee.lan", "box.local."):
+            assert _status(url, {"Host": f"{host}:{port}"}) == 200, host
+        for host in ("other.example", "box.other.example", "local"):
+            assert _status(url, {"Host": f"{host}:{port}"}) == 403, host
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("content_type", ["text/plain", ""])
+def test_body_must_be_declared_as_json(live_server, content_type):
+    url = f"{live_server}/api/templates/preview"
+    assert _status(url, {"Content-Type": content_type}, b"{}") == 415
+
+
+def test_template_preview_is_sandboxed():
+    result = api.preview_template("", "{{ cycler.__init__.__globals__ }}")
+    assert "unsafe" in result["error"]
+    assert result["body"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# making changes over HTTP, as the page does
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def call(live_server):
+    def call(method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        headers = {} if body is None else {"Content-Type": "application/json"}
+        req = urllib.request.Request(
+            f"{live_server}/api/{path}", data=data, headers=headers, method=method
+        )
+        try:
+            with closing(urllib.request.urlopen(req)) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with closing(e):
+                return e.code, json.loads(e.read())
+
+    return call
+
+
+@pytest.mark.parametrize("name", ["Eve", "Zoë Smith", "R&D/Ops?", "100%"])
+def test_http_person_lifecycle(call, name):
+    path = "people/" + urllib.parse.quote(name, safe="")
+    assert call("POST", "people", {"name": name, "email": "e@x.com"})[0] == 201
+    assert call("POST", "people", {"name": name})[0] == 409
+
+    status, person = call("PUT", path, {"organisation": "Org9", "active": False})
+    assert (status, person["name"], person["organisation"]) == (200, name, "Org9")
+    assert person["active"] is False
+    assert person["email"] == "e@x.com"
+    assert person in call("GET", "people")[1]
+
+    assert call("DELETE", path) == (200, {"deleted": name})
+    assert person not in call("GET", "people")[1]
+    assert call("DELETE", path)[0] == 404
+
+
+def test_http_import_people(call):
+    status, result = call("POST", "people/import", {"text": "Eve, Org3\nAlice\n"})
+    assert (status, result["added"], result["skipped"]) == (200, 1, 1)
+    assert "Eve" in [p["name"] for p in call("GET", "people")[1]]
+
+
+def test_http_delete_refused_for_someone_with_history(call):
+    status, result = call("DELETE", "people/Alice")
+    assert status == 409
+    assert "inactive" in result["error"]
+    assert "Alice" in [p["name"] for p in call("GET", "people")[1]]
+
+
+def test_http_round_lifecycle(call):
+    status, created = call("POST", "rounds", {"date": "2026-06-01"})
+    assert (status, created["number"]) == (201, 2)
+    assert call("POST", "rounds", {"date": "2026-06-01"})[0] == 409
+
+    # Alice sits out, leaving Bob and Charlie
+    config = {
+        "date": "2026-06-08",
+        "removes": [{"name": "Alice", "until": 3}],
+        "overrides": [{"pair": ["Bob", "Charlie"], "weight": -5}],
+    }
+    status, saved = call("PUT", "rounds/2/config", config)
+    assert status == 200
+    assert saved["date"] == "2026-06-08"
+    assert saved["removes"] == config["removes"]
+    assert saved["overrides"] == config["overrides"]
+
+    status, solution = call("POST", "rounds/solve", {})
+    assert (status, solution["round"]) == (200, 2)
+    (pair,) = solution["pairs"]
+    names = {pair["primary"]["name"], pair["secondary"]["name"]}
+    assert names == {"Bob", "Charlie"}
+
+    status, again = call("POST", "rounds/solve", {"regenerate": True})
+    assert (status, again["round"]) == (200, 2)
+    assert call("GET", "rounds/2")[1]["solution"]["round"] == 2
+    assert [r["number"] for r in call("GET", "rounds")[1]] == [1, 2]
+    assert call("GET", "history")[1]["rounds_count"] == 2
+
+
+def test_http_templates_and_email_preview(call):
+    assert call("GET", "rounds/1/emails")[0] == 400  # no templates yet
+
+    templates = {"subject": "Coffee", "body": "Hi {{ primary.name }} ☕"}
+    assert call("PUT", "templates", templates)[0] == 200
+    saved = call("GET", "templates")[1]
+    assert {k: saved[k] for k in templates} == templates
+
+    status, emails = call("GET", "rounds/1/emails")
+    assert status == 200
+    assert "Hi Alice ☕" in [m["body"] for m in emails["messages"]]
+
+
+@pytest.mark.parametrize(
+    "method, path, body, status",
+    [
+        ("PUT", "rounds/1/config", {"date": "soon"}, 400),
+        ("PUT", "rounds/99/config", {}, 404),
+        ("PUT", "people/Nobody", {}, 404),
+        ("POST", "rounds/solve", {"max_seconds": "ages"}, 400),
+        ("GET", "nothing", None, 404),
+        ("DELETE", "rounds", None, 404),
+    ],
+)
+def test_http_errors(call, method, path, body, status):
+    actual, result = call(method, path, body)
+    assert actual == status
+    assert result["error"]
+
+
+def test_http_invalid_json(live_server):
+    headers = {"Content-Type": "application/json"}
+    assert _status(f"{live_server}/api/people", headers, b"{oops") == 400
+
+
+@pytest.mark.parametrize("open_browser", [True, False])
+def test_serve_until_interrupted(tmp_path, monkeypatch, capsys, open_browser):
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+
+    def interrupted(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ColetteServer, "serve_forever", interrupted)
+    serve(tmp_path, port=0, open_browser=open_browser)
+
+    out = capsys.readouterr().out
+    assert "Shutting down" in out
+    assert len(opened) == open_browser
+    assert all(url in out for url in opened)

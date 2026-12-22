@@ -121,7 +121,27 @@ function gotoRound(n) {
   location.hash = "#/round/" + n;
 }
 
+// Requests can finish after the user has moved on. Each view starts with this,
+// and checks before touching the page:
+//   latest() — nothing has been drawn since, so this view may still draw itself;
+//   active() — the user hasn't left, so it's fine to refresh or go elsewhere.
+let routeId = 0;
+let renderId = 0;
+function startView() {
+  const route = routeId;
+  const render = ++renderId;
+  return {
+    latest: () => render === renderId,
+    active: () => route === routeId,
+  };
+}
+
+// Set by views that can be edited: whether leaving now would lose changes.
+let hasUnsaved = null;
+
 function handleRoute() {
+  routeId++;
+  hasUnsaved = null;
   const [seg, arg] = location.hash.replace(/^#\/?/, "").split("/");
   if (seg === "people") {
     setActiveTab("people");
@@ -144,7 +164,30 @@ function handleRoute() {
   }
 }
 
-globalThis.addEventListener("hashchange", handleRoute);
+// Entries are numbered so that, if the user decides to stay, we know which way to
+// go to undo the navigation: it may have been a link or the back/forward buttons.
+let routeHash = location.hash;
+let routeIndex = history.state?.index ?? 0;
+history.replaceState({ index: routeIndex }, "");
+
+globalThis.addEventListener("hashchange", () => {
+  if (location.hash === routeHash) return; // back where we were, after staying
+  const index = history.state?.index ?? routeIndex + 1;
+  if (hasUnsaved?.() && !confirm("Leave without saving your changes?")) {
+    emailPreviewRound = null;
+    history.go(routeIndex - index || -1);
+    return;
+  }
+  routeHash = location.hash;
+  routeIndex = index;
+  history.replaceState({ index }, "");
+  handleRoute();
+});
+
+// closing or reloading the page; the browser words the question itself
+globalThis.addEventListener("beforeunload", (e) => {
+  if (hasUnsaved?.()) e.preventDefault();
+});
 
 tabsEl.addEventListener("click", (e) => {
   const tab = e.target.closest(".tab");
@@ -208,16 +251,20 @@ function setupThemeToggle() {
 
 // ================================================================ OVERVIEW
 views.overview = async function () {
+  const view = startView();
   loading();
   let s, rounds;
   try {
     [s, rounds] = await Promise.all([api("/api/status"), api("/api/rounds")]);
   } catch (e) {
+    if (!view.latest()) return;
     main.innerHTML = `<div class="card"><p class="muted">${
       esc(e.message)
     }</p></div>`;
     return;
   }
+
+  if (!view.latest()) return;
 
   const solved = rounds.filter((r) => r.has_solution);
   const last = solved.length ? solved[solved.length - 1] : null;
@@ -322,7 +369,7 @@ views.overview = async function () {
       await withBusy(ev.target, async () => {
         const r = await api("/api/rounds", { method: "POST", body: {} });
         toast(`Created round ${r.number}`);
-        gotoRound(r.number);
+        if (view.active()) gotoRound(r.number);
       });
     },
   );
@@ -340,7 +387,7 @@ views.overview = async function () {
             solvedNote(sol)
           }`,
         );
-        gotoRound(sol.round);
+        if (view.active()) gotoRound(sol.round);
       });
     },
   );
@@ -402,6 +449,9 @@ async function withSolve(btn, message, fn) {
   const old = btn.innerHTML;
   btn.disabled = true;
   btn.innerHTML = `<span class="spinner"></span>`;
+  // Changes made now would miss this solve, and be lost when the page refreshes.
+  const configArea = document.getElementById("config-area");
+  if (configArea) configArea.inert = true;
   // Stay silent for quick solves; show a message only if it's slow, and
   // escalate the wording if it's genuinely taking a while.
   const noticeTimer = setTimeout(() => showStatus(message), SOLVE_NOTICE_MS);
@@ -419,6 +469,7 @@ async function withSolve(btn, message, fn) {
     clearTimeout(noticeTimer);
     clearTimeout(hardTimer);
     hideStatus();
+    if (configArea) configArea.inert = false;
     busy = false;
   }
 }
@@ -479,17 +530,21 @@ function renderGettingStarted(s, rounds) {
 
 // ================================================================ PEOPLE
 views.people = async function () {
+  const view = startView();
   loading();
   let people;
   try {
     people = await api("/api/people");
   } catch (e) {
+    if (!view.latest()) return;
     // A missing people.csv is fine (handled as empty); this only fires for a
     // people.csv that exists but can't be parsed.
     main.innerHTML = `<div class="card"><p class="muted">${esc(e.message)}</p>
       <p class="small muted">Fix or remove people.csv in the working directory, then reload.</p></div>`;
     return;
   }
+
+  if (!view.latest()) return;
 
   const rows = people
     .map(
@@ -549,6 +604,10 @@ Charlie Day"></textarea>
       </details>
     </div>`;
 
+  const refresh = () => {
+    if (view.active()) views.people();
+  };
+
   document.getElementById("add-person").addEventListener(
     "click",
     async (ev) => {
@@ -568,7 +627,7 @@ Charlie Day"></textarea>
           },
         });
         toast(`Added ${name}`);
-        views.people();
+        refresh();
       });
     },
   );
@@ -588,7 +647,7 @@ Charlie Day"></textarea>
       if (res.skipped) parts.push(`skipped ${res.skipped} existing`);
       if (res.errors.length) parts.push(`${res.errors.length} errors`);
       toast(parts.join(", "));
-      views.people();
+      refresh();
     });
   });
 
@@ -625,19 +684,19 @@ Charlie Day"></textarea>
           method: "DELETE",
         });
         toast(`Deleted ${name}`);
-        views.people();
+        refresh();
       } catch (err) {
         toast(err.message, true);
       }
     } else if (e.target.classList.contains("edit")) {
       const person = people.find((p) => p.name === name);
-      if (person) openEditPerson(person);
+      if (person) openEditPerson(person, refresh);
     }
   });
 };
 
 // Edit a person in a modal dialog so the table never reflows (no jumpy rows).
-function openEditPerson(person) {
+function openEditPerson(person, refresh) {
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
   backdrop.innerHTML = `
@@ -697,7 +756,7 @@ function openEditPerson(person) {
       });
       toast(`Updated ${body.name}`);
       close();
-      views.people();
+      refresh();
     } catch (err) {
       toast(err.message, true);
       btn.disabled = false;
@@ -708,6 +767,7 @@ function openEditPerson(person) {
 
 // ================================================================ ROUNDS
 views.rounds = async function () {
+  const view = startView();
   loading();
   let rounds, status;
   try {
@@ -716,11 +776,14 @@ views.rounds = async function () {
       api("/api/status"),
     ]);
   } catch (e) {
+    if (!view.latest()) return;
     main.innerHTML = `<div class="card"><p class="muted">${
       esc(e.message)
     }</p></div>`;
     return;
   }
+
+  if (!view.latest()) return;
 
   const cells = rounds
     .slice()
@@ -780,7 +843,7 @@ views.rounds = async function () {
       await withBusy(ev.target, async () => {
         const r = await api("/api/rounds", { method: "POST", body: {} });
         toast(`Created round ${r.number}`);
-        gotoRound(r.number);
+        if (view.active()) gotoRound(r.number);
       });
     },
   );
@@ -812,6 +875,38 @@ function currentCfgBody() {
     overrides: edit.overrides,
     costs: edit.costs,
   };
+}
+
+// Save round n's settings, which then count as unchanged.
+async function saveConfig(n, view) {
+  await api(`/api/rounds/${n}/config`, {
+    method: "PUT",
+    body: currentCfgBody(),
+  });
+  if (!view.active()) return;
+  resetEditHistory();
+  rerenderConfig?.();
+}
+
+// Redo the latest round's pairings. If its settings were `justSaved` and this
+// fails, the pairings don't match them, so leave "Save & regenerate" available.
+async function regenerate(
+  view,
+  { justSaved, maxSeconds, timeoutMs = SOLVE_TIMEOUT_MS },
+) {
+  try {
+    return await api("/api/rounds/solve", {
+      method: "POST",
+      body: { regenerate: true, max_seconds: maxSeconds },
+      timeoutMs,
+    });
+  } catch (e) {
+    if (justSaved && view.active()) {
+      editDirty = true;
+      rerenderConfig?.();
+    }
+    throw e;
+  }
 }
 
 // ---- undo / redo for the config editor ------------------------------------
@@ -858,7 +953,8 @@ globalThis.addEventListener("keydown", (e) => {
   const undo = key === "z" && !e.shiftKey;
   const redo = (key === "z" && e.shiftKey) || key === "y";
   if (!undo && !redo) return;
-  if (!edit || !document.getElementById("config-area")) return;
+  const area = document.getElementById("config-area");
+  if (!edit || !area || area.inert) return;
   const ae = document.activeElement;
   if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return;
   e.preventDefault();
@@ -867,6 +963,7 @@ globalThis.addEventListener("keydown", (e) => {
 });
 
 async function showRound(n, { silent = false } = {}) {
+  const view = startView();
   setActiveTab("rounds");
   const scrollPos = window.scrollY;
   if (!silent) loading();
@@ -879,6 +976,7 @@ async function showRound(n, { silent = false } = {}) {
       api("/api/status"),
     ]);
   } catch (e) {
+    if (!view.latest()) return;
     main.innerHTML = `<div class="card"><p class="muted">${esc(e.message)}</p>
       <button class="btn" id="back">Back to rounds</button></div>`;
     document.getElementById("back").addEventListener(
@@ -887,6 +985,8 @@ async function showRound(n, { silent = false } = {}) {
     );
     return;
   }
+
+  if (!view.latest()) return;
 
   const allNames = people.map((p) => p.name);
   const isNextUnsolved = n === status.next_round && !data.solution;
@@ -905,6 +1005,7 @@ async function showRound(n, { silent = false } = {}) {
     }
     : null;
   resetEditHistory(); // fresh load → clear undo history and the dirty flag
+  hasUnsaved = () => editDirty;
 
   const generateBtn = isNextUnsolved
     ? `<button class="btn primary" id="solve">Generate pairings</button>`
@@ -940,21 +1041,23 @@ async function showRound(n, { silent = false } = {}) {
     "click",
     () => setView("rounds"),
   );
-  renderConfigEditor(n, allNames, { isLatestSolved });
+  renderConfigEditor(n, allNames, view, { isLatestSolved });
 
   document.getElementById("solve")?.addEventListener("click", async (ev) => {
     await withSolve(ev.target, "Generating pairings…", async () => {
+      if (editDirty) await saveConfig(n, view);
       const sol = await api("/api/rounds/solve", {
         method: "POST",
         body: {},
         timeoutMs: SOLVE_TIMEOUT_MS,
       });
       toast(`Generated ${sol.pairs.length} pairs${solvedNote(sol)}`);
-      showRound(sol.round, { silent: true });
+      if (view.active()) await showRound(sol.round, { silent: true });
     });
   });
 
   const refreshSolution = (sol) => {
+    if (!view.active()) return;
     document.getElementById("solution-area").innerHTML = renderSolution(sol, {
       canDiscourage: true,
     });
@@ -970,9 +1073,11 @@ async function showRound(n, { silent = false } = {}) {
           longBtn,
           "Trying for longer — this can take a couple of minutes…",
           async () => {
-            const sol = await api("/api/rounds/solve", {
-              method: "POST",
-              body: { regenerate: true, max_seconds: 120 },
+            const justSaved = editDirty;
+            if (justSaved) await saveConfig(n, view);
+            const sol = await regenerate(view, {
+              justSaved,
+              maxSeconds: 120,
               timeoutMs: 130000,
             });
             refreshSolution(sol);
@@ -1001,18 +1106,9 @@ async function showRound(n, { silent = false } = {}) {
         );
         if (existing) existing.weight += DISCOURAGE_STEP;
         else edit.overrides.push({ pair: [a, b], weight: DISCOURAGE_STEP });
-        await api(`/api/rounds/${n}/config`, {
-          method: "PUT",
-          body: currentCfgBody(),
-        });
-        const sol = await api("/api/rounds/solve", {
-          method: "POST",
-          body: { regenerate: true },
-          timeoutMs: SOLVE_TIMEOUT_MS,
-        });
+        await saveConfig(n, view);
+        const sol = await regenerate(view, { justSaved: true });
         refreshSolution(sol);
-        resetEditHistory(); // change was just saved → it's the new baseline
-        renderConfigEditor(n, allNames, { isLatestSolved });
         toast(`Pushed ${a} and ${b} apart${solvedNote(sol)}`);
       });
     },
@@ -1082,7 +1178,7 @@ function renderSolution(sol, { canDiscourage = false } = {}) {
     }</p>`
     : "";
   const cost = sol.cost && sol.cost > 0
-    ? `<p class="small muted">Solution cost: ${sol.cost}</p>`
+    ? `<p class="small muted">Solution cost: ${esc(sol.cost)}</p>`
     : "";
   const note = sol.optimal === false
     ? `<div class="solve-note">
@@ -1142,7 +1238,12 @@ function renderEmails(messages, area) {
 }
 
 // ---- config editor ----
-function renderConfigEditor(n, allNames, { isLatestSolved = false } = {}) {
+function renderConfigEditor(
+  n,
+  allNames,
+  view,
+  { isLatestSolved = false } = {},
+) {
   const area = document.getElementById("config-area");
   if (!edit) {
     area.innerHTML =
@@ -1192,9 +1293,9 @@ function renderConfigEditor(n, allNames, { isLatestSolved = false } = {}) {
     .map(
       (o) => `
       <span class="chip">${esc(o.pair[0])} + ${esc(o.pair[1])}
-      <span class="muted">${
-        o.weight > 0 ? "avoid" : "prefer"
-      } (${o.weight})</span>
+      <span class="muted">${o.weight > 0 ? "avoid" : "prefer"} (${
+        esc(o.weight)
+      })</span>
       <button data-override-idx="${o.i}" title="Remove" aria-label="Remove override for ${
         esc(o.pair[0])
       } and ${esc(o.pair[1])}">&times;</button></span>`,
@@ -1206,7 +1307,7 @@ function renderConfigEditor(n, allNames, { isLatestSolved = false } = {}) {
       ([k, v]) => `
       <label class="field" style="margin-bottom:.5rem">
         <span>${esc(k.replace(/_/g, " "))}</span>
-        <input type="number" data-cost="${esc(k)}" value="${v}">
+        <input type="number" data-cost="${esc(k)}" value="${esc(v)}">
       </label>`,
     )
     .join("");
@@ -1289,7 +1390,8 @@ function renderConfigEditor(n, allNames, { isLatestSolved = false } = {}) {
   }>${saveLabel}</button>
       </div>`;
 
-  const rerender = () => renderConfigEditor(n, allNames, { isLatestSolved });
+  const rerender = () =>
+    renderConfigEditor(n, allNames, view, { isLatestSolved });
   rerenderConfig = rerender; // let undo/redo re-render the editor
 
   area.querySelector("#undo-config")?.addEventListener("click", undoEdit);
@@ -1421,46 +1523,46 @@ function renderConfigEditor(n, allNames, { isLatestSolved = false } = {}) {
     if (!editDirty || busy) return;
     const message = isLatestSolved ? "Saving & regenerating…" : "Saving…";
     await withSolve(ev.target, message, async () => {
-      await api(`/api/rounds/${n}/config`, {
-        method: "PUT",
-        body: currentCfgBody(),
-      });
+      await saveConfig(n, view);
       if (isLatestSolved) {
-        const sol = await api("/api/rounds/solve", {
-          method: "POST",
-          body: { regenerate: true },
-          timeoutMs: SOLVE_TIMEOUT_MS,
-        });
+        const sol = await regenerate(view, { justSaved: true });
         toast(
           `Saved & regenerated (${sol.pairs.length} pairs)${solvedNote(sol)}`,
         );
       } else {
         toast("Configuration saved");
       }
-      showRound(n, { silent: true });
+      if (view.active()) await showRound(n, { silent: true });
     });
   });
 }
 
 // ================================================================ HISTORY
 views.history = async function () {
+  const view = startView();
   loading();
   let h;
   try {
     h = await api("/api/history");
   } catch (e) {
+    if (!view.latest()) return;
     main.innerHTML = `<div class="card"><p class="muted">${
       esc(e.message)
     }</p></div>`;
     return;
   }
 
+  if (!view.latest()) return;
+
   const rd = h.round_dates || {};
   const fmtRounds = (rounds) =>
     rounds
       .map((
         n,
-      ) => (rd[n] ? `${n} <span class="muted">(${esc(rd[n])})</span>` : `${n}`))
+      ) => (rd[n]
+        ? `${esc(n)} <span class="muted">(${esc(rd[n])})</span>`
+        : esc(n))
+      )
       .join(", ");
 
   const repeatRows = h.repeats
@@ -1544,6 +1646,7 @@ const STARTER_BODY = `<html>
 `;
 
 views.email = async function () {
+  const view = startView();
   loading();
   let tpl, rounds;
   try {
@@ -1552,11 +1655,14 @@ views.email = async function () {
       api("/api/rounds"),
     ]);
   } catch (e) {
+    if (!view.latest()) return;
     main.innerHTML = `<div class="card"><p class="muted">${
       esc(e.message)
     }</p></div>`;
     return;
   }
+
+  if (!view.latest()) return;
 
   // only rounds with a config can be rendered (templates need round_config.*)
   const solved = rounds
@@ -1625,6 +1731,11 @@ views.email = async function () {
   const liveEl = document.getElementById("live-preview");
   const liveErr = document.getElementById("live-error");
 
+  // read back from the fields, which tidy up line endings
+  let saved = { subject: subjectEl.value, body: bodyEl.value };
+  hasUnsaved = () =>
+    subjectEl.value !== saved.subject || bodyEl.value !== saved.body;
+
   // Build the preview card once and update its parts in place, so the iframe
   // isn't recreated on every keystroke (which caused a white flash).
   function buildLiveCard() {
@@ -1691,10 +1802,9 @@ views.email = async function () {
     btn.disabled = true;
     btn.innerHTML = `<span class="spinner"></span>`;
     try {
-      await api("/api/templates", {
-        method: "PUT",
-        body: { subject: subjectEl.value, body: bodyEl.value },
-      });
+      const body = { subject: subjectEl.value, body: bodyEl.value };
+      await api("/api/templates", { method: "PUT", body });
+      saved = body;
       toast("Templates saved");
     } catch (e) {
       toast(e.message, true);
@@ -1707,12 +1817,13 @@ views.email = async function () {
   const previewBtn = document.getElementById("prev-btn");
   const doPreview = async (btn) => {
     const n = Number(document.getElementById("prev-round").value);
+    const area = document.getElementById("email-area");
     const old = btn.innerHTML;
     btn.disabled = true;
     btn.innerHTML = `<span class="spinner"></span>`;
     try {
       const res = await api(`/api/rounds/${n}/emails`);
-      renderEmails(res.messages, document.getElementById("email-area"));
+      renderEmails(res.messages, area);
     } catch (e) {
       toast(e.message, true);
     } finally {
